@@ -91,6 +91,15 @@ struct PendingAlias {
     global: bool,
 }
 
+/// A hoisted type declaration whose resolution waits for its statement,
+/// because it depends on a local declared earlier in the same block.
+#[derive(Clone)]
+enum Deferred {
+    Alias(DefId),
+    /// The record and the ids of all records created for it (nested ones too).
+    Record(RecId, std::ops::Range<RecId>),
+}
+
 pub(super) fn check_module(
     an: &mut Analysis,
     host: &dyn Host,
@@ -120,6 +129,9 @@ pub(super) fn check_module(
         hoisted: HashSet::new(),
         presigs: HashMap::new(),
         pending_aliases: HashMap::new(),
+        deferred: HashMap::new(),
+        deferred_rids: HashSet::new(),
+        prescan_after: None,
     };
     c.push_scope(Some(Span::new(0, src.len())), true);
     c.fns.push(FnCtx {
@@ -163,6 +175,13 @@ struct Checker<'a> {
     presigs: HashMap<u32, (Rc<FnType>, Option<DefId>)>,
     /// Hoisted type aliases not resolved yet (resolved on first use).
     pending_aliases: HashMap<DefId, PendingAlias>,
+    /// Type declarations resolved at their statement, keyed by statement start.
+    deferred: HashMap<u32, Deferred>,
+    /// Records (and their nested records) whose body is not filled yet.
+    deferred_rids: HashSet<RecId>,
+    /// Record ids whose `function R.f()` statements still need pre-scanning
+    /// once the current statement is done.
+    prescan_after: Option<std::ops::Range<RecId>>,
 }
 
 impl<'a> Checker<'a> {
@@ -654,6 +673,7 @@ impl<'a> Checker<'a> {
     fn hoist(&mut self, stmts: &[Stmt]) {
         let mut records: Vec<(RecId, &RecordBody)> = Vec::new();
         let mut aliases: Vec<DefId> = Vec::new();
+        let late = late_type_names(stmts);
         for stmt in stmts {
             let StmtKind::TypeDecl {
                 is_global,
@@ -681,13 +701,21 @@ impl<'a> Checker<'a> {
             };
             match &**def {
                 TypeDef::Record(body) => {
+                    let first = self.an.store.records.len() as RecId;
                     let rid = self.record_shell(&name.text, body.is_interface, type_params);
                     let args = self.record_args(rid);
                     let ty = Type::TypeDecl(Rc::new(Type::Record(rid, args)));
                     let d = self.declare_type_name(name, kind, ty, stmt.span.start, *is_global);
                     self.an.store.records[rid as usize].def = Some(d);
                     self.declare_nested(rid, body);
-                    records.push((rid, body));
+                    if late.contains(name.text.as_str()) {
+                        let ids = first..self.an.store.records.len() as RecId;
+                        self.deferred_rids.extend(ids.clone());
+                        self.deferred
+                            .insert(stmt.span.start, Deferred::Record(rid, ids));
+                    } else {
+                        records.push((rid, body));
+                    }
                 }
                 TypeDef::Enum(members) => {
                     let eid = self.new_enum(&name.text, members);
@@ -725,7 +753,11 @@ impl<'a> Checker<'a> {
                             global: *is_global,
                         },
                     );
-                    aliases.push(d);
+                    if late.contains(name.text.as_str()) {
+                        self.deferred.insert(stmt.span.start, Deferred::Alias(d));
+                    } else {
+                        aliases.push(d);
+                    }
                 }
             }
         }
@@ -735,7 +767,13 @@ impl<'a> Checker<'a> {
         for (rid, body) in records {
             self.fill_record(rid, body);
         }
-        // record functions: `function R.f()` adds `f` to `R` (visible to earlier code)
+        self.prescan_record_fns(stmts, None);
+    }
+
+    /// `function R.f()` adds `f` to `R` (visible to earlier code). With
+    /// `only`, handles just the records in that id range (a deferred record
+    /// that has just been filled); otherwise skips deferred records.
+    fn prescan_record_fns(&mut self, stmts: &[Stmt], only: Option<&std::ops::Range<RecId>>) {
         for stmt in stmts {
             let StmtKind::Function {
                 path, method, func, ..
@@ -757,6 +795,13 @@ impl<'a> Checker<'a> {
                 Type::Record(r, a) => (*r, a.clone()),
                 _ => continue,
             };
+            let wanted = match only {
+                Some(ids) => ids.contains(&rid),
+                None => !self.deferred_rids.contains(&rid),
+            };
+            if !wanted {
+                continue;
+            }
             let fname = &path[path.len() - 1];
             let self_ty = if *method {
                 Some(Type::Record(rid, args.clone()))
@@ -1325,6 +1370,9 @@ impl<'a> Checker<'a> {
         self.hoist(stmts);
         for s in stmts {
             self.stmt(s);
+            if let Some(ids) = self.prescan_after.take() {
+                self.prescan_record_fns(stmts, Some(&ids));
+            }
         }
     }
 
@@ -1371,6 +1419,19 @@ impl<'a> Checker<'a> {
             StmtKind::TypeDecl { name, def, .. } => {
                 if !self.hoisted.contains(&s.span.start) {
                     self.hoist(std::slice::from_ref(s));
+                }
+                match self.deferred.remove(&s.span.start) {
+                    Some(Deferred::Alias(d)) => self.force_alias(d),
+                    Some(Deferred::Record(rid, ids)) => {
+                        if let TypeDef::Record(body) = &**def {
+                            for r in ids.clone() {
+                                self.deferred_rids.remove(&r);
+                            }
+                            self.fill_record(rid, body);
+                            self.prescan_after = Some(ids);
+                        }
+                    }
+                    None => {}
                 }
                 if let TypeDef::Record(body) = &**def {
                     if let Some(VarSlot {
@@ -3398,5 +3459,120 @@ fn block_exits(b: &Block) -> bool {
             _ => false,
         },
         _ => false,
+    }
+}
+
+/// Names of the type declarations in `stmts` that must be resolved in program
+/// order rather than hoisted: those that refer to a value declared by a
+/// statement of the same block (`local ffi = require("ffi")` followed by
+/// `local type CData = ffi.CData`), directly or through another such type.
+fn late_type_names(stmts: &[Stmt]) -> HashSet<&str> {
+    let mut values: HashSet<&str> = HashSet::new();
+    let mut types: Vec<(&str, Vec<&str>)> = Vec::new();
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Local { names, .. } | StmtKind::Global { names, .. } => {
+                values.extend(names.iter().map(|n| n.name.text.as_str()));
+            }
+            StmtKind::LocalFunction { name, .. } => {
+                values.insert(name.text.as_str());
+            }
+            StmtKind::TypeDecl { name, def, .. } if !name.is_missing() => {
+                let mut refs = Vec::new();
+                typedef_refs(def, &mut refs);
+                types.push((name.text.as_str(), refs));
+            }
+            _ => {}
+        }
+    }
+    let mut late: HashSet<&str> = HashSet::new();
+    if values.is_empty() || types.is_empty() {
+        return late;
+    }
+    for (n, _) in &types {
+        values.remove(n);
+    }
+    loop {
+        let mut changed = false;
+        for (n, refs) in &types {
+            if !late.contains(n) && refs.iter().any(|r| values.contains(r) || late.contains(r)) {
+                late.insert(n);
+                changed = true;
+            }
+        }
+        if !changed {
+            return late;
+        }
+    }
+}
+
+/// First names of the nominal types a type definition refers to.
+fn typedef_refs<'a>(def: &'a TypeDef, out: &mut Vec<&'a str>) {
+    match def {
+        TypeDef::Record(body) => {
+            if let Some(t) = &body.array_elem {
+                type_refs(t, out);
+            }
+            for t in &body.interfaces {
+                type_refs(t, out);
+            }
+            for e in &body.entries {
+                match e {
+                    RecordEntry::Field { ty, .. } => type_refs(ty, out),
+                    RecordEntry::Nested {
+                        type_params, def, ..
+                    } => {
+                        for tp in type_params {
+                            if let Some(c) = &tp.constraint {
+                                type_refs(c, out);
+                            }
+                        }
+                        typedef_refs(def, out);
+                    }
+                }
+            }
+        }
+        TypeDef::Alias(t) => type_refs(t, out),
+        TypeDef::Enum(_) | TypeDef::Require(_) => {}
+    }
+}
+
+fn type_refs<'a>(t: &'a TypeExpr, out: &mut Vec<&'a str>) {
+    match &t.kind {
+        TypeExprKind::Nominal { names, args } => {
+            if let Some(n) = names.first() {
+                out.push(n.text.as_str());
+            }
+            for a in args {
+                type_refs(a, out);
+            }
+        }
+        TypeExprKind::Array(e) => type_refs(e, out),
+        TypeExprKind::Map(k, v) => {
+            type_refs(k, out);
+            type_refs(v, out);
+        }
+        TypeExprKind::Tuple(ts) | TypeExprKind::Union(ts) => {
+            for t in ts {
+                type_refs(t, out);
+            }
+        }
+        TypeExprKind::Function(f) => {
+            for tp in &f.type_params {
+                if let Some(c) = &tp.constraint {
+                    type_refs(c, out);
+                }
+            }
+            for p in &f.params {
+                type_refs(&p.ty, out);
+            }
+            if let Some(v) = &f.varargs {
+                type_refs(v, out);
+            }
+            for r in &f.rets.types {
+                type_refs(r, out);
+            }
+        }
+        TypeExprKind::Nil | TypeExprKind::Error => {}
     }
 }
