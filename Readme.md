@@ -3,7 +3,7 @@
 A language server for [Teal](https://github.com/teal-language/tl), written in
 Rust.
 
-> This project was written entirely by AI. Expect rough edges and
+> This project was written entirely by AI. Expect rough edges.
 
 ## Features
 
@@ -26,16 +26,6 @@ Under the hood it has its own error-tolerant parser for the Teal 0.24 grammar
 and its own type checker with flow typing (`is` narrowing, `assert`, early
 returns). It follows `require` into other files and reads `tlconfig.lua`
 (`source_dir`, `include_dir`, `global_env_def`).
-
-## Building
-
-Requires a recent stable Rust toolchain.
-
-```sh
-cargo build --release
-```
-
-The binary is `target/release/teal-lsp` (`teal-lsp.exe` on Windows).
 
 ## Usage
 
