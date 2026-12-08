@@ -103,6 +103,7 @@ pub struct Stmt {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum StmtKind {
     Local {
         names: Vec<AttribName>,

@@ -1932,7 +1932,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                     // ...and narrows to the assigned type (like tl's flow typing)
-                    self.narrow_on_assign(name, &slot, exp, &v);
+                    self.narrow_on_assign(name, slot, exp, &v);
                 }
                 Target::Other => {
                     let exp = &expected[i];
@@ -2570,7 +2570,7 @@ impl<'a> Checker<'a> {
                         if m.va {
                             lit.array.push(m.first());
                         } else {
-                            lit.array.extend(m.types.into_iter());
+                            lit.array.extend(m.types);
                         }
                     } else {
                         lit.array.push(self.infer(v, None));
@@ -3376,15 +3376,15 @@ impl<'a> Checker<'a> {
 }
 
 fn always_truthy(e: &Expr) -> bool {
-    match &e.unparen().kind {
+    matches!(
+        &e.unparen().kind,
         ExprKind::True
-        | ExprKind::Integer
-        | ExprKind::Float
-        | ExprKind::Str(_)
-        | ExprKind::Table(_)
-        | ExprKind::Function(_) => true,
-        _ => false,
-    }
+            | ExprKind::Integer
+            | ExprKind::Float
+            | ExprKind::Str(_)
+            | ExprKind::Table(_)
+            | ExprKind::Function(_)
+    )
 }
 
 /// Whether control never falls through the end of the block.

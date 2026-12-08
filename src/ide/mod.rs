@@ -209,13 +209,11 @@ fn describe_type_decl(an: &Analysis, prefix: &str, name: &str, t: &Type) -> Stri
                 out.push_str(&header.join(", "));
             }
             out.push('\n');
-            let mut shown = 0;
-            for f in &info.fields {
+            for (shown, f) in info.fields.iter().enumerate() {
                 if shown >= 40 {
                     out.push_str("   ...\n");
                     break;
                 }
-                shown += 1;
                 match &f.ty {
                     Type::TypeDecl(inner) => {
                         let kind = match &**inner {
@@ -307,8 +305,8 @@ pub fn doc_comment(an: &Analysis, def: DefId) -> Option<String> {
 
 fn clean_comment(c: &str) -> String {
     let body = c.strip_prefix("--").unwrap_or(c);
-    if body.starts_with('[') {
-        let level = body[1..].chars().take_while(|&ch| ch == '=').count();
+    if let Some(rest) = body.strip_prefix('[') {
+        let level = rest.chars().take_while(|&ch| ch == '=').count();
         let open = level + 2;
         if body.len() >= open * 2 {
             return body[open..body.len() - open].trim().to_string();
